@@ -312,7 +312,7 @@ class AgentTransportAnalyzer:
 
         # Interpolate along geodesic
         geodesic_states = [state_a]
-        for t in np.linspace(0, 1, n_steps, endpoint=False)[1:]:
+        for t in np.linspace(0, 1, n_steps + 2)[1:-1]:
             # Interpolate positions
             interpolated = (1 - t) * state_a + t * state_b
             geodesic_states.append(interpolated)
