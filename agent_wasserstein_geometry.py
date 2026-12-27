@@ -2,9 +2,8 @@
 """
 Agent Wasserstein Geometry — Optimal transport for AI state comparison.
 
-Computes the "cost" of transforming one agent state (memory distribution) into another
-using Wasserstein distance (Earth Mover's Distance). Solves the 240-year-old Monge
-transport problem for AI agents.
+Computes discrete optimal-transport objectives between empirical agent-state
+distributions and exposes their transport couplings.
 
 Why this matters:
 - Cosine similarity measures angle between vectors
@@ -28,10 +27,13 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple, cast
 
 import numpy as np
 import ot
+from scipy.spatial.distance import cdist
+
+GroundMetric = Literal["euclidean", "sqeuclidean", "cosine", "cityblock"]
 
 
 # ---------------------------------------------------------------------------
@@ -42,9 +44,10 @@ import ot
 @dataclass
 class TransportPlan:
     """Optimal transport plan between two agent states."""
+
     plan: np.ndarray  # (n, m) matrix: how much mass moves from i to j
     cost: float  # Total transport cost
-    distance: float  # Wasserstein distance
+    distance: float  # Wasserstein distance for Euclidean ground geometry
     n_source: int
     n_target: int
     metadata: Dict[str, Any] = field(default_factory=dict)
@@ -53,7 +56,7 @@ class TransportPlan:
         """Human-readable summary of transport plan."""
         lines = [f"Transport Plan ({self.n_source} → {self.n_target})"]
         lines.append("=" * 60)
-        lines.append(f"  Wasserstein distance: {self.distance:.4f}")
+        lines.append(f"  Transport distance: {self.distance:.4f}")
         lines.append(f"  Total cost: {self.cost:.4f}")
         lines.append(f"  Non-zero transports: {np.count_nonzero(self.plan > 1e-6)}")
 
@@ -67,7 +70,7 @@ class TransportPlan:
             tgt = idx % self.n_target
             mass = self.plan[src, tgt]
             if mass > 1e-6:
-                lines.append(f"  {i+1}. source[{src}] → target[{tgt}]: {mass:.4f}")
+                lines.append(f"  {i + 1}. source[{src}] → target[{tgt}]: {mass:.4f}")
 
         return "\n".join(lines)
 
@@ -75,11 +78,49 @@ class TransportPlan:
 @dataclass
 class BarycenterResult:
     """Wasserstein barycenter (average) of multiple agent states."""
-    barycenter: np.ndarray  # Average distribution
-    positions: np.ndarray  # Average positions in embedding space
-    distances: List[float]  # Distance from each input to barycenter
+
+    barycenter: np.ndarray  # Mass assigned to each barycenter support point
+    positions: np.ndarray  # Barycenter support points in embedding space
+    distances: List[float]  # Wasserstein distance from each input to barycenter
     n_states: int
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class InterpolatedState:
+    """Weighted support of a discrete displacement interpolation."""
+
+    positions: np.ndarray
+    weights: np.ndarray
+    t: float
+
+    @property
+    def shape(self) -> Tuple[int, ...]:
+        """Expose the support shape for compatibility with array callers."""
+        return self.positions.shape
+
+    @property
+    def ndim(self) -> int:
+        """Return the number of support-position dimensions."""
+        return self.positions.ndim
+
+    def __len__(self) -> int:
+        """Return the number of support points."""
+        return len(self.positions)
+
+    def __getitem__(self, key: Any) -> Any:
+        """Index support positions without discarding stored weights."""
+        return self.positions[key]
+
+    def __array__(
+        self,
+        dtype: Optional[np.dtype] = None,
+        copy: Optional[bool] = None,
+    ) -> np.ndarray:
+        """Convert to support positions when NumPy requests an array."""
+        if copy is None:
+            return np.asarray(self.positions, dtype=dtype)
+        return np.array(self.positions, dtype=dtype, copy=copy)
 
 
 # ---------------------------------------------------------------------------
@@ -116,10 +157,14 @@ class AgentTransportAnalyzer:
     ) -> None:
         if metric not in ("euclidean", "sqeuclidean", "cosine", "cityblock"):
             raise ValueError(f"Unknown metric: {metric}")
-        if reg is not None and reg <= 0:
+        if reg is not None and (not np.isfinite(reg) or reg <= 0):
             raise ValueError(f"reg must be positive, got {reg}")
+        if not isinstance(num_iter_max, int) or num_iter_max <= 0:
+            raise ValueError(
+                f"num_iter_max must be a positive integer, got {num_iter_max}"
+            )
 
-        self.metric = metric
+        self.metric: GroundMetric = cast(GroundMetric, metric)
         self.reg = reg
         self.num_iter_max = num_iter_max
 
@@ -139,16 +184,19 @@ class AgentTransportAnalyzer:
             weights_b: Optional weights for state_b (must sum to 1).
 
         Returns:
-            Wasserstein distance (minimum work to transform a into b).
+            Wasserstein distance. Squared-Euclidean ground costs are converted
+            from the transport objective to 2-Wasserstein distance.
 
         Raises:
             ValueError: If inputs are invalid.
         """
         state_a = self._validate_state(state_a)
         state_b = self._validate_state(state_b)
+        self._validate_ground_metric_inputs(state_a, state_b)
 
         # Compute cost matrix
-        M = ot.dist(state_a, state_b, metric=self.metric)
+        M = np.asarray(cdist(state_a, state_b, metric=self.metric), dtype=np.float64)
+        self._validate_cost_matrix(M)
 
         # Uniform weights if not provided
         if weights_a is None:
@@ -159,15 +207,16 @@ class AgentTransportAnalyzer:
         weights_a = self._validate_weights(weights_a, len(state_a))
         weights_b = self._validate_weights(weights_b, len(state_b))
 
-        # Compute Wasserstein distance
-        if self.reg is None:
-            # Exact OT (Earth Mover's Distance)
-            distance = ot.emd2(weights_a, weights_b, M, numItermax=self.num_iter_max)
-        else:
-            # Entropy-regularized OT (Sinkhorn)
-            distance = ot.sinkhorn2(weights_a, weights_b, M, reg=self.reg, numItermax=self.num_iter_max)
+        if (
+            self.reg is None
+            and np.array_equal(state_a, state_b)
+            and np.array_equal(weights_a, weights_b)
+        ):
+            return 0.0
 
-        return float(distance)
+        plan = self._compute_coupling(M, weights_a, weights_b)
+        objective = float(np.sum(plan * M))
+        return self._objective_to_distance(objective)
 
     def transport_plan(
         self,
@@ -178,8 +227,8 @@ class AgentTransportAnalyzer:
     ) -> TransportPlan:
         """Compute optimal transport plan between two agent states.
 
-        The transport plan shows exactly how to move mass from state_a to state_b
-        with minimum total cost.
+        With exact OT, the transport plan minimizes total ground cost. With
+        regularization, it is the entropy-regularized Sinkhorn coupling.
 
         Args:
             state_a: First state (n_samples, embedding_dim).
@@ -195,9 +244,11 @@ class AgentTransportAnalyzer:
         """
         state_a = self._validate_state(state_a)
         state_b = self._validate_state(state_b)
+        self._validate_ground_metric_inputs(state_a, state_b)
 
         # Compute cost matrix
-        M = ot.dist(state_a, state_b, metric=self.metric)
+        M = np.asarray(cdist(state_a, state_b, metric=self.metric), dtype=np.float64)
+        self._validate_cost_matrix(M)
 
         # Uniform weights if not provided
         if weights_a is None:
@@ -208,15 +259,9 @@ class AgentTransportAnalyzer:
         weights_a = self._validate_weights(weights_a, len(state_a))
         weights_b = self._validate_weights(weights_b, len(state_b))
 
-        # Compute transport plan
-        if self.reg is None:
-            plan = ot.emd(weights_a, weights_b, M, numItermax=self.num_iter_max)
-        else:
-            plan = ot.sinkhorn(weights_a, weights_b, M, reg=self.reg, numItermax=self.num_iter_max)
-
-        # Compute total cost
+        plan = self._compute_coupling(M, weights_a, weights_b)
         cost = float(np.sum(plan * M))
-        distance = self.wasserstein_distance(state_a, state_b, weights_a, weights_b)
+        distance = self._objective_to_distance(cost)
 
         return TransportPlan(
             plan=plan,
@@ -231,16 +276,19 @@ class AgentTransportAnalyzer:
         states: List[np.ndarray],
         weights: Optional[np.ndarray] = None,
         num_iter: int = 100,
+        n_support: Optional[int] = None,
     ) -> BarycenterResult:
         """Compute Wasserstein barycenter (average) of multiple agent states.
 
-        The barycenter is the "average" state that minimizes the sum of
-        Wasserstein distances to all input states.
+        The free-support solver numerically seeks an average state minimizing
+        the weighted sum of squared 2-Wasserstein distances.
 
         Args:
             states: List of agent states (each n_samples, embedding_dim).
             weights: Optional weights for each state (must sum to 1).
             num_iter: Number of iterations for barycenter computation.
+            n_support: Number of barycenter support points. Defaults to the
+                largest input support size.
 
         Returns:
             BarycenterResult with the average state and distances.
@@ -250,39 +298,91 @@ class AgentTransportAnalyzer:
         """
         if len(states) < 2:
             raise ValueError(f"Need at least 2 states, got {len(states)}")
+        if self.metric != "sqeuclidean":
+            raise ValueError("Wasserstein barycenters require metric='sqeuclidean'")
+        if self.reg is not None:
+            raise ValueError("Wasserstein barycenters require exact OT (reg=None)")
+        if not isinstance(num_iter, int) or num_iter <= 0:
+            raise ValueError(f"num_iter must be a positive integer, got {num_iter}")
 
-        # Validate all states have same dimension
-        dim = states[0].shape[1] if states[0].ndim == 2 else 1
-        for i, state in enumerate(states):
-            state = self._validate_state(state)
-            if (state.shape[1] if state.ndim == 2 else 1) != dim:
-                raise ValueError(f"State {i} has dimension {state.shape[1]}, expected {dim}")
+        validated_states = [self._validate_state(state) for state in states]
+        dim = validated_states[0].shape[1]
+        for i, state in enumerate(validated_states):
+            if state.shape[1] != dim:
+                raise ValueError(
+                    f"State {i} has dimension {state.shape[1]}, expected {dim}"
+                )
 
         # Uniform weights if not provided
         if weights is None:
             weights = np.ones(len(states)) / len(states)
         weights = self._validate_weights(weights, len(states))
 
-        # Compute barycenter using discrete barycenter algorithm
-        # This is a simplified version — full implementation would use
-        # ot.barycenter_unbalanced or similar
-        n_samples = min(len(s) for s in states)
+        if n_support is None:
+            n_support = max(len(state) for state in validated_states)
+        if not isinstance(n_support, int) or n_support <= 0:
+            raise ValueError(f"n_support must be a positive integer, got {n_support}")
 
-        # Stack states and compute average positions
-        all_positions = np.vstack([s[:n_samples] for s in states])
-        barycenter_positions = np.mean(all_positions, axis=0).reshape(-1, dim)
+        n_samples = n_support
+        barycenter_weights = np.ones(n_samples, dtype=np.float64) / n_samples
+        measure_weights = [
+            np.ones(len(state), dtype=np.float64) / len(state)
+            for state in validated_states
+        ]
+        initial_positions = self._initial_barycenter_support(
+            validated_states, n_samples
+        )
+        barycenter_output = ot.lp.free_support_barycenter(
+            measures_locations=validated_states,
+            measures_weights=measure_weights,
+            X_init=initial_positions,
+            b=barycenter_weights,
+            weights=weights,
+            numItermax=num_iter,
+            log=True,
+        )
+        if not isinstance(barycenter_output, tuple) or len(barycenter_output) != 2:
+            raise RuntimeError("barycenter solver returned an invalid result")
+        positions_output, solver_log = barycenter_output
+        displacements = np.asarray(
+            solver_log.get("displacement_square_norms", []), dtype=np.float64
+        )
+        if (
+            displacements.size == 0
+            or not np.isfinite(displacements[-1])
+            or displacements[-1] > 1e-7
+        ):
+            raise RuntimeError("barycenter solver did not converge")
+
+        barycenter_positions = np.asarray(positions_output, dtype=np.float64)
+        if (
+            barycenter_positions.shape != (n_samples, dim)
+            or not np.isfinite(barycenter_positions).all()
+        ):
+            raise RuntimeError("barycenter solver returned an invalid result")
 
         # Compute distances from each state to barycenter
         distances = []
-        for state in states:
-            d = self.wasserstein_distance(state[:n_samples], barycenter_positions)
+        for state, state_weights in zip(validated_states, measure_weights):
+            d = self.wasserstein_distance(
+                state,
+                barycenter_positions,
+                state_weights,
+                barycenter_weights,
+            )
             distances.append(d)
 
         return BarycenterResult(
-            barycenter=weights,  # Simplified: just return weights
+            barycenter=barycenter_weights,
             positions=barycenter_positions,
             distances=distances,
             n_states=len(states),
+            metadata={
+                "state_weights": weights.copy(),
+                "support_size": n_samples,
+                "num_iter_max": num_iter,
+                "iterations": int(displacements.size),
+            },
         )
 
     def geodesic(
@@ -290,11 +390,13 @@ class AgentTransportAnalyzer:
         state_a: np.ndarray,
         state_b: np.ndarray,
         n_steps: int = 10,
-    ) -> List[np.ndarray]:
+        weights_a: Optional[np.ndarray] = None,
+        weights_b: Optional[np.ndarray] = None,
+    ) -> List[InterpolatedState]:
         """Compute geodesic (shortest path) between two agent states.
 
-        The geodesic in Wasserstein space shows the optimal trajectory
-        for transforming state_a into state_b.
+        For exact quadratic transport, the geodesic is the displacement path
+        induced by an optimal coupling.
 
         Args:
             state_a: Starting state.
@@ -302,30 +404,39 @@ class AgentTransportAnalyzer:
             n_steps: Number of intermediate steps.
 
         Returns:
-            List of n_steps+2 states (including start and end).
+            List of n_steps+2 weighted states (including start and end).
         """
+        if not isinstance(n_steps, int) or n_steps < 0:
+            raise ValueError(f"n_steps must be a non-negative integer, got {n_steps}")
+        if self.metric != "sqeuclidean":
+            raise ValueError("Displacement geodesics require metric='sqeuclidean'")
+        if self.reg is not None:
+            raise ValueError("Displacement geodesics require exact OT (reg=None)")
+
         state_a = self._validate_state(state_a)
         state_b = self._validate_state(state_b)
+        if state_a.shape[1] != state_b.shape[1]:
+            raise ValueError("states must have the same embedding dimension")
+        weights_a = self._uniform_or_validated_weights(weights_a, len(state_a))
+        weights_b = self._uniform_or_validated_weights(weights_b, len(state_b))
 
-        # Compute transport plan
-        plan = self.transport_plan(state_a, state_b)
+        plan = self.transport_plan(state_a, state_b, weights_a, weights_b)
 
-        # Interpolate along geodesic
-        geodesic_states = [state_a]
-        for t in np.linspace(0, 1, n_steps + 2)[1:-1]:
-            # Interpolate positions
-            interpolated = (1 - t) * state_a + t * state_b
-            geodesic_states.append(interpolated)
-
-        geodesic_states.append(state_b)
-        return geodesic_states
+        return [
+            self._interpolate_plan(
+                state_a, state_b, plan.plan, float(t), weights_a, weights_b
+            )
+            for t in np.linspace(0, 1, n_steps + 2)
+        ]
 
     def displacement_interpolation(
         self,
         state_a: np.ndarray,
         state_b: np.ndarray,
         t: float = 0.5,
-    ) -> np.ndarray:
+        weights_a: Optional[np.ndarray] = None,
+        weights_b: Optional[np.ndarray] = None,
+    ) -> InterpolatedState:
         """Compute McCann interpolation at time t between two states.
 
         Args:
@@ -334,26 +445,178 @@ class AgentTransportAnalyzer:
             t: Interpolation parameter (0 = state_a, 1 = state_b).
 
         Returns:
-            Interpolated state at time t.
+            Weighted support of the exact discrete interpolation at time t.
         """
         if not 0 <= t <= 1:
             raise ValueError(f"t must be in [0, 1], got {t}")
+        if self.metric != "sqeuclidean":
+            raise ValueError("Displacement interpolation requires metric='sqeuclidean'")
+        if self.reg is not None:
+            raise ValueError("Displacement interpolation requires exact OT (reg=None)")
 
         state_a = self._validate_state(state_a)
         state_b = self._validate_state(state_b)
+        if state_a.shape[1] != state_b.shape[1]:
+            raise ValueError("states must have the same embedding dimension")
+        weights_a = self._uniform_or_validated_weights(weights_a, len(state_a))
+        weights_b = self._uniform_or_validated_weights(weights_b, len(state_b))
 
-        # Compute optimal transport
-        plan = self.transport_plan(state_a, state_b)
-
-        # For each point in state_a, find where it goes in state_b
-        # This is a simplified version — full McCann interpolation uses
-        # the transport map, not just linear interpolation
-        interpolated = (1 - t) * state_a + t * state_b[:len(state_a)]
-        return interpolated
+        plan = self.transport_plan(state_a, state_b, weights_a, weights_b)
+        return self._interpolate_plan(
+            state_a, state_b, plan.plan, t, weights_a, weights_b
+        )
 
     # -----------------------------------------------------------------------
     # Private helpers
     # -----------------------------------------------------------------------
+
+    def _validate_cost_matrix(self, cost: np.ndarray) -> None:
+        """Reject undefined ground costs before calling an OT solver."""
+        if not np.isfinite(cost).all():
+            detail = (
+                " Cosine distance requires every state vector to have non-zero norm."
+                if self.metric == "cosine"
+                else ""
+            )
+            raise ValueError(f"ground cost matrix contains non-finite values.{detail}")
+
+    def _validate_ground_metric_inputs(
+        self,
+        state_a: np.ndarray,
+        state_b: np.ndarray,
+    ) -> None:
+        """Reject vectors for which the configured ground metric is undefined."""
+        if self.metric != "cosine":
+            return
+        threshold = np.finfo(np.float64).tiny
+        if (np.linalg.norm(state_a, axis=1) <= threshold).any() or (
+            np.linalg.norm(state_b, axis=1) <= threshold
+        ).any():
+            raise ValueError(
+                "cosine distance requires every state vector to have non-zero norm"
+            )
+
+    def _compute_coupling(
+        self,
+        cost: np.ndarray,
+        weights_a: np.ndarray,
+        weights_b: np.ndarray,
+    ) -> np.ndarray:
+        """Compute a coupling and reject solver failure or non-convergence."""
+        if self.reg is None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                plan_output, log = ot.emd(
+                    weights_a,
+                    weights_b,
+                    cost,
+                    numItermax=self.num_iter_max,
+                    log=True,
+                )
+            if log.get("warning") is not None:
+                raise RuntimeError(
+                    f"transport solver did not converge: {log['warning']}"
+                )
+            plan = np.asarray(plan_output, dtype=np.float64)
+        else:
+            active_a = weights_a > 0.0
+            active_b = weights_b > 0.0
+            active_cost = cost[np.ix_(active_a, active_b)]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                plan_output, log = ot.sinkhorn(
+                    weights_a[active_a],
+                    weights_b[active_b],
+                    active_cost,
+                    reg=self.reg,
+                    method="sinkhorn_epsilon_scaling",
+                    numItermax=self.num_iter_max,
+                    warn=False,
+                    log=True,
+                )
+            active_plan = np.asarray(plan_output, dtype=np.float64)
+            self._validate_coupling(
+                active_plan,
+                weights_a[active_a],
+                weights_b[active_b],
+            )
+            errors = np.asarray(log.get("err", []), dtype=np.float64)
+            if errors.size == 0 or not np.isfinite(errors[-1]) or errors[-1] > 1e-7:
+                raise RuntimeError("transport solver did not converge")
+            plan = np.zeros_like(cost, dtype=np.float64)
+            plan[np.ix_(active_a, active_b)] = active_plan
+
+        self._validate_coupling(plan, weights_a, weights_b)
+        return plan
+
+    def _objective_to_distance(self, objective: float) -> float:
+        """Convert a non-negative transport objective to the public distance."""
+        if -10.0 * np.finfo(np.float64).eps <= objective < 0.0:
+            objective = 0.0
+        elif objective < 0.0:
+            raise RuntimeError("transport solver returned a negative objective")
+        if self.metric == "sqeuclidean":
+            return float(np.sqrt(objective))
+        return objective
+
+    @staticmethod
+    def _validate_coupling(
+        plan: np.ndarray,
+        weights_a: np.ndarray,
+        weights_b: np.ndarray,
+    ) -> None:
+        """Fail closed when a numerical solver does not return a coupling."""
+        if not np.isfinite(plan).all() or (plan < -1e-12).any():
+            raise RuntimeError("transport solver returned an invalid coupling")
+        if not np.allclose(plan.sum(axis=1), weights_a, atol=1e-7, rtol=1e-7):
+            raise RuntimeError("transport solver did not preserve source marginal")
+        if not np.allclose(plan.sum(axis=0), weights_b, atol=1e-7, rtol=1e-7):
+            raise RuntimeError("transport solver did not preserve target marginal")
+
+    def _uniform_or_validated_weights(
+        self,
+        weights: Optional[np.ndarray],
+        n: int,
+    ) -> np.ndarray:
+        """Return normalized user weights or a uniform distribution."""
+        if weights is None:
+            return np.ones(n, dtype=np.float64) / n
+        return self._validate_weights(weights, n)
+
+    @staticmethod
+    def _initial_barycenter_support(
+        states: List[np.ndarray],
+        n_support: int,
+    ) -> np.ndarray:
+        """Choose deterministic, input-order-independent initial support."""
+        pooled = np.vstack(states)
+        order = np.lexsort(
+            tuple(pooled[:, i] for i in reversed(range(pooled.shape[1])))
+        )
+        sorted_points = pooled[order]
+        indices = np.rint(np.linspace(0, len(sorted_points) - 1, n_support)).astype(int)
+        return sorted_points[indices].copy()
+
+    @staticmethod
+    def _interpolate_plan(
+        state_a: np.ndarray,
+        state_b: np.ndarray,
+        plan: np.ndarray,
+        t: float,
+        weights_a: np.ndarray,
+        weights_b: np.ndarray,
+    ) -> InterpolatedState:
+        """Push an optimal coupling through the linear interpolation map."""
+        if t == 0.0:
+            return InterpolatedState(state_a.copy(), weights_a.copy(), t)
+        if t == 1.0:
+            return InterpolatedState(state_b.copy(), weights_b.copy(), t)
+
+        source, target = np.nonzero(plan > 0)
+        masses = plan[source, target]
+        masses = masses / masses.sum()
+        positions = (1.0 - t) * state_a[source] + t * state_b[target]
+        return InterpolatedState(positions=positions, weights=masses, t=t)
 
     def _validate_state(self, state: np.ndarray) -> np.ndarray:
         """Validate and convert agent state to numpy array."""
@@ -385,12 +648,13 @@ class AgentTransportAnalyzer:
         if (weights < 0).any():
             raise ValueError("weights must be non-negative")
 
-        # Normalize to sum to 1
-        total = weights.sum()
-        if total <= 0:
+        # Scale before summing so valid finite weights near float64 limits do
+        # not overflow during normalization.
+        scale = weights.max()
+        if scale <= 0:
             raise ValueError("weights must sum to positive value")
-
-        return weights / total
+        scaled_weights = weights / scale
+        return scaled_weights / scaled_weights.sum()
 
 
 # ---------------------------------------------------------------------------
@@ -445,9 +709,9 @@ def main() -> None:
         # Analyze
         analyzer = AgentTransportAnalyzer(metric=args.metric, reg=args.reg)
 
-        # Wasserstein distance
+        # Transport distance
         distance = analyzer.wasserstein_distance(state_a, state_b)
-        print(f"Wasserstein distance: {distance:.4f}")
+        print(f"Transport distance: {distance:.4f}")
         print()
 
         # Transport plan
@@ -455,16 +719,19 @@ def main() -> None:
         print(plan.summary())
         print()
 
-        # Geodesic
-        geodesic = analyzer.geodesic(state_a, state_b, n_steps=5)
-        print(f"Geodesic path: {len(geodesic)} states")
-        for i, state in enumerate(geodesic):
-            print(f"  Step {i}: shape {state.shape}")
-        print()
+        if args.metric == "sqeuclidean" and args.reg is None:
+            geodesic = analyzer.geodesic(state_a, state_b, n_steps=5)
+            print(f"Geodesic path: {len(geodesic)} states")
+            for i, state in enumerate(geodesic):
+                print(f"  Step {i}: shape {state.shape}")
+            print()
 
-        # Interpolation
-        interpolated = analyzer.displacement_interpolation(state_a, state_b, t=0.5)
-        print(f"Interpolated state at t=0.5: shape {interpolated.shape}")
+            interpolated = analyzer.displacement_interpolation(state_a, state_b, t=0.5)
+            print(f"Interpolated state at t=0.5: shape {interpolated.shape}")
+        else:
+            print(
+                "Geodesic and displacement interpolation skipped: exact quadratic OT required"
+            )
     else:
         parser.print_help()
 

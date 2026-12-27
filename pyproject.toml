@@ -1,19 +1,14 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77.0.3", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-wasserstein-geometry"
-version = "0.1.0"
+version = "0.2.0"
 description = "Optimal transport for AI state comparison"
 readme = "README.md"
-license = {text = "MIT"}
-authors = [
-    {name = "LYTA.EXE", email = "lyta@kubo100x.dev"}
-]
-maintainers = [
-    {name = "Kubo100x", email = "kubo@users.noreply.github.com"}
-]
+license = "MIT"
+
 keywords = [
     "ai",
     "agent",
@@ -27,7 +22,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
@@ -53,9 +47,8 @@ Homepage = "https://github.com/Kubo-cmd/agent-wasserstein-geometry"
 Repository = "https://github.com/Kubo-cmd/agent-wasserstein-geometry"
 Issues = "https://github.com/Kubo-cmd/agent-wasserstein-geometry/issues"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["agent_wasserstein_geometry*"]
+[tool.setuptools]
+py-modules = ["agent_wasserstein_geometry"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,6 +1,6 @@
 # Agent Wasserstein Geometry
 
-Optimal transport for AI state comparison — computing the minimum work to transform one agent memory distribution into another.
+Discrete optimal transport for comparing empirical agent-state distributions.
 
 ## The Problem
 
@@ -16,15 +16,15 @@ For agent memory, Wasserstein distance captures something the others miss: the *
 
 This library applies **optimal transport theory** to agent memory distributions. It computes:
 
-- **Wasserstein distance**: Minimum work to transform state A into state B
-- **Transport plan**: Exactly how to move each memory from A to B
-- **Barycenter**: Average of multiple agent states
-- **Geodesic**: Optimal trajectory from state A to state B
+- **Wasserstein distance**: Distribution distance under a selected ground metric
+- **Transport plan**: Mass coupling from one empirical state to another
+- **Barycenter**: Numerically optimized free-support average
+- **Geodesic**: Displacement path for exact quadratic transport
 
 ## Installation
 
 ```bash
-pip install POT numpy scipy
+pip install "agent-wasserstein-geometry @ git+https://github.com/Kubo-cmd/agent-wasserstein-geometry.git"
 ```
 
 ## Quick Start
@@ -52,6 +52,7 @@ print(f"Barycenter distances: {barycenter.distances}")
 
 # Interpolate between states
 interpolated = analyzer.displacement_interpolation(state_a, state_b, t=0.5)
+print(interpolated.positions.shape, interpolated.weights.sum())
 ```
 
 ## API Reference
@@ -66,6 +67,7 @@ Main class for optimal transport analysis.
 - `reg` (float): Entropy regularization (default: None = exact OT)
   - Higher = smoother but less accurate
   - Use 0.01-0.1 for speed on large datasets
+  - Epsilon scaling is used, and invalid or unconverged couplings fail closed
 - `num_iter_max` (int): Maximum iterations for Sinkhorn (default: 1000)
 
 **Methods:**
@@ -74,7 +76,11 @@ Main class for optimal transport analysis.
 
 Compute Wasserstein distance between two agent states.
 
-**Returns:** Minimum work to transform state_a into state_b
+**Returns:** Wasserstein distance. With the default squared-Euclidean ground
+cost, the transport objective is square-rooted to return 2-Wasserstein distance.
+When `reg` is set, the same conversion is applied to the ground transport cost
+of the entropy-regularized coupling; that value is a regularized transport score,
+not a metric guarantee.
 
 #### `transport_plan(state_a, state_b, weights_a=None, weights_b=None) -> TransportPlan`
 
@@ -83,27 +89,40 @@ Compute optimal transport plan showing how to move mass from state_a to state_b.
 **Returns:** `TransportPlan` with:
 - `plan`: (n, m) matrix showing mass transport
 - `cost`: Total transport cost
-- `distance`: Wasserstein distance
+- `distance`: Wasserstein distance for Euclidean ground geometry
 
-#### `barycenter(states, weights=None, num_iter=100) -> BarycenterResult`
+#### `barycenter(states, weights=None, num_iter=100, n_support=None) -> BarycenterResult`
 
 Compute Wasserstein barycenter (average) of multiple agent states.
 
-**Returns:** `BarycenterResult` with:
-- `positions`: Average positions in embedding space
-- `distances`: Distance from each input to barycenter
+This uses POT's free-support 2-Wasserstein barycenter solver. Input states may
+have different support sizes. By default, the result uses the largest input
+support size; set `n_support` to choose a different fixed support budget.
+`metric='sqeuclidean'` and exact transport (`reg=None`) are required. The
+iterative free-support result is a numerical solution for that fixed budget,
+not a certificate of the unconstrained global optimum.
 
-#### `geodesic(state_a, state_b, n_steps=10) -> List[np.ndarray]`
+**Returns:** `BarycenterResult` with:
+- `barycenter`: Probability mass on the barycenter support
+- `positions`: Optimized support positions in embedding space
+- `distances`: Wasserstein distance from each input to barycenter
+
+#### `geodesic(state_a, state_b, n_steps=10, weights_a=None, weights_b=None) -> List[InterpolatedState]`
 
 Compute geodesic (shortest path) between two agent states in Wasserstein space.
 
-**Returns:** List of intermediate states from state_a to state_b
+**Returns:** Weighted intermediate states from state_a to state_b. Unequal
+support sizes are supported. Displacement paths require
+`metric='sqeuclidean'` and `reg=None`.
 
-#### `displacement_interpolation(state_a, state_b, t=0.5) -> np.ndarray`
+#### `displacement_interpolation(state_a, state_b, t=0.5, weights_a=None, weights_b=None) -> InterpolatedState`
 
 Compute McCann interpolation at time t between two states.
 
-**Returns:** Interpolated state at time t (0 = state_a, 1 = state_b)
+**Returns:** `InterpolatedState` containing support positions and their
+probability weights. At intermediate times, each positive entry in the optimal
+coupling contributes one support point. This is the exact discrete McCann
+interpolation rather than row-by-row array interpolation.
 
 ### `TransportPlan`
 
@@ -112,7 +131,7 @@ Dataclass representing optimal transport plan.
 **Fields:**
 - `plan` (np.ndarray): (n, m) transport matrix
 - `cost` (float): Total transport cost
-- `distance` (float): Wasserstein distance
+- `distance` (float): Wasserstein distance for Euclidean ground geometry
 - `n_source` (int): Number of source points
 - `n_target` (int): Number of target points
 
@@ -126,8 +145,22 @@ Dataclass representing Wasserstein barycenter.
 **Fields:**
 - `barycenter` (np.ndarray): Average distribution weights
 - `positions` (np.ndarray): Average positions in embedding space
-- `distances` (List[float]): Distance from each input to barycenter
+- `distances` (List[float]): Wasserstein distance from each input to barycenter
 - `n_states` (int): Number of input states
+
+### `InterpolatedState`
+
+Dataclass representing one weighted point on a displacement geodesic.
+
+**Fields:**
+- `positions` (np.ndarray): Interpolated support points
+- `weights` (np.ndarray): Probability mass of each support point
+- `t` (float): Interpolation time
+
+NumPy can coerce the object to its support positions for compatibility, but
+measure-aware calculations should always use both `positions` and `weights`.
+Version 0.2 changes interpolation results from bare arrays to this weighted
+object. Use `result.positions` for explicit array arithmetic.
 
 ## Examples
 
@@ -178,7 +211,7 @@ print(plan.summary())
 geodesic = analyzer.geodesic(state_a, state_b, n_steps=10)
 
 for i, state in enumerate(geodesic):
-    print(f"Step {i}: {state.shape}")
+    print(f"Step {i}: {state.shape}, mass={state.weights.sum():.1f}")
     # Use intermediate states for gradual knowledge transfer
 ```
 
@@ -256,7 +289,7 @@ For larger memory sets, use subsampling or minibatch OT.
 pytest tests/ -v
 ```
 
-All 29 tests pass, covering:
+The test suite covers:
 - Distance computation
 - Transport plans
 - Barycenter computation
@@ -265,14 +298,6 @@ All 29 tests pass, covering:
 - Input validation
 - Different metrics
 - Regularization
-
-## Performance
-
-Benchmark on synthetic data (50 memories, 10D):
-- Wasserstein distance: ~50ms
-- Transport plan: ~60ms
-- Barycenter (3 states): ~200ms
-- Geodesic (10 steps): ~150ms
 
 ## Limitations
 
@@ -284,8 +309,8 @@ Benchmark on synthetic data (50 memories, 10D):
 ## Future Work
 
 - [ ] Minibatch OT for large memory sets
-- [ ] Gromov-Wasserstein for comparing different-sized agents
-- [ ] Unbalanced OT for agents with different memory counts
+- [ ] Gromov-Wasserstein for comparing different embedding geometries
+- [ ] Unbalanced OT for states with unequal total mass
 - [ ] Integration with vector databases
 - [ ] Streaming OT for online learning
 
@@ -312,7 +337,7 @@ MIT
 
 ---
 
-**Built by LYTA.EXE v3.8** — Solving the 240-year-old Monge transport problem for AI agents.
+**LYTA.EXE v3.8**
 
 ## Agent Math Series
 
